@@ -29,8 +29,14 @@ sign_with_profile() {
   sign --entitlements "$entitlements" "$bundle"
 }
 
-for framework in RlCsqtt RlCsqttCompat RlCsqttr RlSlipstream; do
-  sign "$app/Frameworks/$framework.framework"
+# dotglob: hidden entries must fail the check too; nullglob: no Frameworks folder means nothing to sign.
+shopt -s dotglob nullglob
+for framework in "$app/Frameworks"/*; do
+  if [[ "$framework" != *.framework || ! -d "$framework" ]]; then
+    echo "$framework is not a .framework bundle" >&2
+    exit 1
+  fi
+  sign "$framework"
 done
 sign_with_profile "$app/PlugIns/RawlineTunnel.appex" app.rawline.ios.tunnel
 sign_with_profile "$app/PlugIns/RawlineWidget.appex" app.rawline.ios.widget
