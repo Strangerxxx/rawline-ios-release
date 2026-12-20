@@ -1,0 +1,142 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag in ttrroyy/RawlineIOS, e.g. v0.1.0
+        required: true
+        type: string
+      run_id:
+        description: ID of the ios.yml run that built the tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ inputs.tag }}
+  RUN_ID: ${{ inputs.run_id }}
+  SOURCE_REPO: ttrroyy/RawlineIOS
+  APP_PATH: build/Payload/Rawline.app
+  PROFILES_DIR: build/profiles
+
+jobs:
+  release:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Check inputs
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "Input tag '$TAG' is not v<major>[.<minor>[.<patch>]]" >&2
+            exit 1
+          fi
+          if [[ ! "$RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "Input run_id '$RUN_ID' is not a number" >&2
+            exit 1
+          fi
+
+      - name: Verify build provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/verify_run.sh "$SOURCE_REPO" "$TAG" "$RUN_ID"
+
+      - name: Download unsigned IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$RUN_ID" -R "$SOURCE_REPO" -n Rawline-unsigned-ipa -D build
+          unzip -q build/Rawline-unsigned.ipa -d build
+
+      - name: Check build
+        run: scripts/check_build.sh "$APP_PATH" "${TAG#v}"
+
+      - name: Import distribution certificate
+        env:
+          APPLE_DISTRIBUTION_CERT_P12_BASE64: ${{ secrets.APPLE_DISTRIBUTION_CERT_P12_BASE64 }}
+          APPLE_DISTRIBUTION_CERT_PASSWORD: ${{ secrets.APPLE_DISTRIBUTION_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN_PATH="$RUNNER_TEMP/signing.keychain-db"
+          KEYCHAIN_PASSWORD=$(uuidgen)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          printf '%s' "$APPLE_DISTRIBUTION_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/dist.p12"
+          security import "$RUNNER_TEMP/dist.p12" -P "$APPLE_DISTRIBUTION_CERT_PASSWORD" \
+            -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
+          rm "$RUNNER_TEMP/dist.p12"
+
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+
+          if ! security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q '"Apple Distribution: '; then
+            echo "No Apple Distribution identity in APPLE_DISTRIBUTION_CERT_P12_BASE64" >&2
+            exit 1
+          fi
+
+      - name: Write App Store Connect API key
+        env:
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+        run: |
+          KEY_DIR="$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$KEY_DIR/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+          chmod 700 "$KEY_DIR"
+          (umask 077 && printf '%s\n' "$APP_STORE_CONNECT_API_KEY_P8" > "$KEY_PATH")
+          echo "API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Fetch provisioning profiles
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          mkdir -p "$PROFILES_DIR"
+          scripts/fetch_profile.py "Rawline App Store" app.rawline.ios \
+            "$PROFILES_DIR/app.rawline.ios.mobileprovision"
+          scripts/fetch_profile.py "Rawline Tunnel App Store" app.rawline.ios.tunnel \
+            "$PROFILES_DIR/app.rawline.ios.tunnel.mobileprovision"
+          scripts/fetch_profile.py "Rawline Widget App Store" app.rawline.ios.widget \
+            "$PROFILES_DIR/app.rawline.ios.widget.mobileprovision"
+
+      - name: Sign
+        run: scripts/sign.sh "$APP_PATH" "$RUNNER_TEMP/signing.keychain-db" "$PROFILES_DIR"
+
+      - name: Verify signature
+        run: scripts/verify_signature.py "$APP_PATH"
+
+      - name: Package IPA
+        working-directory: build
+        run: zip -qry Rawline.ipa Payload
+
+      - name: Upload to TestFlight
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: |
+          IPA=build/Rawline.ipa
+          xcrun altool --validate-app "$IPA" \
+            --api-key "$APP_STORE_CONNECT_KEY_ID" --api-issuer "$APP_STORE_CONNECT_ISSUER_ID"
+          xcrun altool --upload-package "$IPA" \
+            --api-key "$APP_STORE_CONNECT_KEY_ID" --api-issuer "$APP_STORE_CONNECT_ISSUER_ID"
+
+      - name: Clean up signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -rf "$HOME/.appstoreconnect/private_keys"

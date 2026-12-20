@@ -4,4 +4,11 @@ Signs unsigned Rawline for iOS builds from ttrroyy/RawlineIOS and uploads them t
 
 ## Structure
 
+- `.github/workflows/release.yml` — signs a ttrroyy/RawlineIOS tag build and uploads it to TestFlight
+- `scripts/verify_run.sh` — checks that the ios.yml run built the tag it claims
+- `scripts/check_build.sh` — checks bundle IDs and versions of the unsigned build
+- `scripts/fetch_profile.py` — downloads a provisioning profile by name from the App Store Connect API
+- `scripts/entitlements.py` — writes signing entitlements after checking the profile allows them
+- `scripts/sign.sh` — signs the frameworks, extensions and app with codesign
+- `scripts/verify_signature.py` — verifies the signature and the signed entitlements
 - `CLAUDE.md` — instructions for Claude Code agents
