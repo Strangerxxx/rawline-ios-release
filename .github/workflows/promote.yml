@@ -1,0 +1,72 @@
+name: Promote
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Version tag in ttrroyy/RawlineIOS with a published release, e.g. v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ inputs.tag }}
+  SOURCE_REPO: ttrroyy/RawlineIOS
+  NOTES_PATH: release-notes.txt
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check input
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){0,2}$ ]]; then
+            echo "Input tag '$TAG' is not v<major>[.<minor>[.<patch>]]" >&2
+            exit 1
+          fi
+
+      - name: Read release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release_notes.sh "$SOURCE_REPO" "$TAG" "$NOTES_PATH"
+
+      - name: Find build number
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BUILD_NUMBER=$(scripts/find_run.sh "$SOURCE_REPO" "$TAG")
+          echo "BUILD_NUMBER=$BUILD_NUMBER" >> "$GITHUB_ENV"
+
+      - name: Write App Store Connect API key
+        env:
+          APP_STORE_CONNECT_API_KEY_P8: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8 }}
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+        run: |
+          KEY_DIR="$HOME/.appstoreconnect/private_keys"
+          KEY_PATH="$KEY_DIR/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          mkdir -p "$KEY_DIR"
+          chmod 700 "$KEY_DIR"
+          (umask 077 && printf '%s\n' "$APP_STORE_CONNECT_API_KEY_P8" > "$KEY_PATH")
+          echo "API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      - name: Promote to public testers
+        env:
+          APP_STORE_CONNECT_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+        run: scripts/promote.py "${TAG#v}" "$BUILD_NUMBER" "$NOTES_PATH"
+
+      - name: Clean up API key
+        if: always()
+        run: rm -rf "$HOME/.appstoreconnect/private_keys"
